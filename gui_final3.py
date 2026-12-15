@@ -2,6 +2,7 @@ import sys
 import cv2
 import torch
 import numpy as np
+import onnxruntime as ort
 
 from datetime import datetime
 from collections import deque
@@ -26,18 +27,20 @@ from ultralytics import YOLO
 
 SEQ_LEN = 8
 FEATURE_DIM = 1280
-HIDDEN_SIZE = 64
-NUM_LAYERS = 1
 
 TEMPERATURE = 1.8
 THRESHOLD = 0.52
+
 VOTE_WINDOW = 20
 VOTE_RATIO = 0.50
+
 STARTUP_FRAMES = 45
 
 YOLO_CONF = 0.25
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+ONNX_PROVIDERS = ["CPUExecutionProvider"]
 
 
 FRAME_TRANSFORM = transforms.Compose([
@@ -56,17 +59,18 @@ FRAME_TRANSFORM = transforms.Compose([
 # ============================================================
 
 def scaled_prob(logit: float, temp: float) -> float:
-    return torch.sigmoid(
-        torch.tensor(logit / temp)
-    ).item()
+
+    return 1.0 / (
+        1.0 + np.exp(-logit / temp)
+    )
 
 
 def apply_background_blur(frame_rgb, person_boxes, blur_strength=51):
+
     """
-    Background blur disabled to preserve the original video clarity.
-    Person detection, bounding boxes, labels, and model predictions
-    continue to work as before.
+    Background blur disabled to preserve original video clarity.
     """
+
     return frame_rgb.copy()
 
 
@@ -137,7 +141,11 @@ class PersonTracker:
                 self.next_id += 1
 
                 self.tracks[best_id] = deque(maxlen=SEQ_LEN)
-                self.pred_hist[best_id] = deque(maxlen=VOTE_WINDOW)
+
+                self.pred_hist[best_id] = deque(
+                    maxlen=VOTE_WINDOW
+                )
+
                 self.frame_counters[best_id] = 0
 
             self.tracks[best_id].append(feat)
@@ -185,6 +193,7 @@ class PersonTracker:
         if is_now_susp:
 
             self.last_suspicious_time[tid] = datetime.now()
+
             return True
 
         if tid in self.last_suspicious_time:
@@ -209,7 +218,7 @@ class InferenceWorker(QThread):
     frame_ready = pyqtSignal(np.ndarray, list)
     error_signal = pyqtSignal(str)
 
-    def __init__(self, source, yolo_model, cnn_model, lstm_model):
+    def __init__(self, source, yolo_model, cnn_model, onnx_session):
 
         super().__init__()
 
@@ -217,13 +226,18 @@ class InferenceWorker(QThread):
 
         self.yolo = yolo_model
         self.cnn = cnn_model
-        self.lstm = lstm_model
+
+        self.lstm = onnx_session
+
+        self.input_name = self.lstm.get_inputs()[0].name
+        self.output_name = self.lstm.get_outputs()[0].name
 
         self._running = True
 
         self.tracker = PersonTracker()
 
     def stop(self):
+
         self._running = False
 
     def run(self):
@@ -233,7 +247,10 @@ class InferenceWorker(QThread):
         try:
 
             if not cap.isOpened():
-                raise RuntimeError("Unable to open selected video.")
+
+                raise RuntimeError(
+                    "Unable to open selected video."
+                )
 
             while self._running:
 
@@ -246,6 +263,10 @@ class InferenceWorker(QThread):
                     frame,
                     cv2.COLOR_BGR2RGB
                 )
+
+                # ----------------------------------------
+                # YOLO PERSON DETECTION
+                # ----------------------------------------
 
                 results = self.yolo(
                     frame_rgb,
@@ -273,6 +294,10 @@ class InferenceWorker(QThread):
                             min(h, y2)
                         ))
 
+                # ----------------------------------------
+                # MOBILENETV2 FEATURE EXTRACTION
+                # ----------------------------------------
+
                 features = []
                 valid_boxes = []
 
@@ -288,12 +313,20 @@ class InferenceWorker(QThread):
                     ).unsqueeze(0).to(DEVICE)
 
                     with torch.no_grad():
+
                         feat = self.cnn(
                             tensor
                         ).cpu().numpy()[0]
 
                     features.append(feat)
-                    valid_boxes.append((x1, y1, x2, y2))
+
+                    valid_boxes.append(
+                        (x1, y1, x2, y2)
+                    )
+
+                # ----------------------------------------
+                # PERSON TRACKING
+                # ----------------------------------------
 
                 assigned_boxes = self.tracker.update(
                     valid_boxes,
@@ -301,6 +334,10 @@ class InferenceWorker(QThread):
                 )
 
                 person_results = []
+
+                # ----------------------------------------
+                # ONNX LSTM INFERENCE
+                # ----------------------------------------
 
                 for tid, box in assigned_boxes.items():
 
@@ -311,32 +348,48 @@ class InferenceWorker(QThread):
 
                     if len(feat_deque) == SEQ_LEN:
 
-                        seq = torch.tensor(
-                            np.stack(list(feat_deque)),
-                            dtype=torch.float32
-                        ).unsqueeze(0).to(DEVICE)
+                        seq = np.stack(
+                            list(feat_deque)
+                        ).astype(np.float32)
 
-                        with torch.no_grad():
+                        seq = np.expand_dims(
+                            seq,
+                            axis=0
+                        )
 
-                            raw_logit = self.lstm(seq).item()
+                        # ONNX Runtime inference
 
-                            prob = scaled_prob(
-                                raw_logit,
-                                TEMPERATURE
+                        outputs = self.lstm.run(
+                            [self.output_name],
+                            {
+                                self.input_name: seq
+                            }
+                        )
+
+                        raw_logit = float(
+                            outputs[0].item()
+                        )
+
+                        prob = scaled_prob(
+                            raw_logit,
+                            TEMPERATURE
+                        )
+
+                        is_susp = (
+                            self.tracker.vote_suspicious(
+                                tid,
+                                prob
                             )
-
-                            is_susp = (
-                                self.tracker.vote_suspicious(
-                                    tid,
-                                    prob
-                                )
-                            )
+                        )
 
                     person_results.append(
                         (box, prob, is_susp)
                     )
 
-                # Keep the complete original frame clear.
+                # ----------------------------------------
+                # DISPLAY
+                # ----------------------------------------
+
                 display = apply_background_blur(
                     frame_rgb,
                     valid_boxes
@@ -384,6 +437,7 @@ class InferenceWorker(QThread):
             self.error_signal.emit(str(e))
 
         finally:
+
             cap.release()
 
 
@@ -414,6 +468,7 @@ class MainWindow(QMainWindow):
         self.preview_cap = None
 
         self.preview_timer = QTimer(self)
+
         self.preview_timer.timeout.connect(
             self._preview_frame
         )
@@ -436,6 +491,7 @@ class MainWindow(QMainWindow):
         self.alert_banner = QLabel("● SYSTEM IDLE")
 
         self.alert_banner.setAlignment(Qt.AlignCenter)
+
         self.alert_banner.setFixedHeight(45)
 
         self.alert_banner.setStyleSheet(
@@ -494,7 +550,7 @@ class MainWindow(QMainWindow):
         ctrl = QHBoxLayout()
 
         self.btn_model = QPushButton(
-            "1. Load Weights"
+            "1. Load ONNX Model"
         )
 
         self.btn_load_video = QPushButton(
@@ -570,16 +626,16 @@ class MainWindow(QMainWindow):
         """)
 
     # --------------------------------------------------------
-    # LOAD MODEL
+    # LOAD MODELS
     # --------------------------------------------------------
 
     def _load_model(self):
 
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select .pth",
-            "",
-            "PyTorch (*.pth)"
+            "Select ONNX Model",
+            "models",
+            "ONNX Model (*.onnx)"
         )
 
         if not path:
@@ -591,28 +647,18 @@ class MainWindow(QMainWindow):
                 "Loading SAD-mart models..."
             )
 
-            from model import SuspiciousActivityLSTM
+            # ----------------------------------------
+            # LOAD ONNX LSTM
+            # ----------------------------------------
 
-            lstm = SuspiciousActivityLSTM(
-                feature_dim=FEATURE_DIM,
-                hidden_size=HIDDEN_SIZE,
-                num_layers=NUM_LAYERS
-            ).to(DEVICE)
-
-            ckpt = torch.load(
+            lstm = ort.InferenceSession(
                 path,
-                map_location=DEVICE
+                providers=ONNX_PROVIDERS
             )
 
-            state_dict = (
-                ckpt["model_state"]
-                if isinstance(ckpt, dict)
-                and "model_state" in ckpt
-                else ckpt
-            )
-
-            lstm.load_state_dict(state_dict)
-            lstm.eval()
+            # ----------------------------------------
+            # LOAD MOBILENETV2
+            # ----------------------------------------
 
             backbone = models.mobilenet_v2(
                 weights=models.MobileNet_V2_Weights.DEFAULT
@@ -626,6 +672,10 @@ class MainWindow(QMainWindow):
 
             cnn.eval()
 
+            # ----------------------------------------
+            # LOAD YOLO
+            # ----------------------------------------
+
             yolo = YOLO("yolov8s.pt")
 
             # Assign only after successful loading
@@ -633,6 +683,18 @@ class MainWindow(QMainWindow):
             self.lstm = lstm
             self.cnn = cnn
             self.yolo = yolo
+
+            self.log_box.append(
+                "ONNX Runtime: CPUExecutionProvider"
+            )
+
+            self.log_box.append(
+                "MobileNetV2: LOADED"
+            )
+
+            self.log_box.append(
+                "YOLOv8s: LOADED"
+            )
 
             self.log_box.append(
                 "SAD-mart Core: SYNCED"
@@ -646,6 +708,10 @@ class MainWindow(QMainWindow):
 
             self.log_box.append(
                 f"Model loading error: {e}"
+            )
+
+            self.alert_banner.setText(
+                "STATUS: MODEL LOADING ERROR"
             )
 
     # --------------------------------------------------------
@@ -717,6 +783,7 @@ class MainWindow(QMainWindow):
             self.preview_timer.stop()
 
             self.preview_cap.release()
+
             self.preview_cap = None
 
             self.log_box.append(
@@ -757,7 +824,7 @@ class MainWindow(QMainWindow):
         ]):
 
             self.log_box.append(
-                "Please load model weights first."
+                "Please load ONNX model first."
             )
 
             return
@@ -883,11 +950,13 @@ class MainWindow(QMainWindow):
         if self.preview_cap is not None:
 
             self.preview_cap.release()
+
             self.preview_cap = None
 
         if self.worker is not None:
 
             self.worker.stop()
+
             self.worker.wait()
 
             self.worker = None
