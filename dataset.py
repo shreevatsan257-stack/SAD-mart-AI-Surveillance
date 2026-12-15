@@ -1,220 +1,502 @@
-import os
 import cv2
 import numpy as np
 import torch
 import torch.nn as nn
+import random
+
+from pathlib import Path
 from torch.utils.data import Dataset
 from torchvision import models, transforms
 from ultralytics import YOLO
-from pathlib import Path
-import random
 from tqdm import tqdm
 
-# ─────────────────────────────────────────────
-# CONFIG
-# ─────────────────────────────────────────────
-DATA_ROOT    = r"C:\Users\hp\Downloads\web_scrapping\my_mart_data"
-CACHE_DIR    = r"C:\Users\hp\Downloads\web_scrapping\src\cache"
-SEQ_LEN      = 8
-FRAME_STRIDE = 1
-IMG_SIZE     = 224
-DEVICE       = "cuda" if torch.cuda.is_available() else "cpu"
+
+# ==================================================
+# CONFIGURATION
+# ==================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
+DATA_ROOT = BASE_DIR / "dcsass_frames"
+CACHE_DIR = BASE_DIR / "cache"
+
+SEQ_LEN = 8
+IMG_SIZE = 224
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 CLASSES = {
-    "suspicious_activity": 1,
-    "normal_activity":     0,
+    "normal": 0,
+    "abnormal": 1
 }
 
-# ─────────────────────────────────────────────
-# TRANSFORMS
-# ─────────────────────────────────────────────
-train_transform = transforms.Compose([
+SPLITS = ["train", "val", "test"]
+
+print("Device:", DEVICE)
+
+
+# ==================================================
+# IMAGE TRANSFORMS
+# ==================================================
+
+image_transform = transforms.Compose([
+
     transforms.ToPILImage(),
+
     transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.RandomHorizontalFlip(),
-    transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2),
+
     transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+
+    transforms.Normalize(
+        [0.485, 0.456, 0.406],
+        [0.229, 0.224, 0.225]
+    )
+
 ])
 
-val_transform = transforms.Compose([
-    transforms.ToPILImage(),
-    transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-])
 
+# ==================================================
+# MOBILENETV2 FEATURE EXTRACTOR
+# ==================================================
 
-# ─────────────────────────────────────────────
-# CNN FEATURE EXTRACTOR
-# ─────────────────────────────────────────────
 def build_feature_extractor():
-    backbone  = models.mobilenet_v2(weights=models.MobileNet_V2_Weights.DEFAULT)
+
+    print("\nLoading MobileNetV2...")
+
+    backbone = models.mobilenet_v2(
+        weights=models.MobileNet_V2_Weights.DEFAULT
+    )
+
     extractor = nn.Sequential(
-        *list(backbone.children())[:-1],
+        backbone.features,
         nn.AdaptiveAvgPool2d((1, 1)),
         nn.Flatten()
     )
-    for p in extractor.parameters():
-        p.requires_grad = False
+
+    for parameter in extractor.parameters():
+        parameter.requires_grad = False
+
     extractor.eval()
-    return extractor.to(DEVICE)
+
+    extractor = extractor.to(DEVICE)
+
+    print("MobileNetV2 loaded successfully.")
+
+    return extractor
 
 
-# ─────────────────────────────────────────────
-# YOLO PERSON CROP
-# ─────────────────────────────────────────────
+# ==================================================
+# YOLO PERSON DETECTION AND CROPPING
+# ==================================================
+
 def get_person_crop(yolo_model, frame_rgb, pad=10):
-    results = yolo_model(frame_rgb, classes=[0], verbose=False)
-    boxes   = results[0].boxes
+
+    results = yolo_model(
+        frame_rgb,
+        classes=[0],
+        verbose=False
+    )
+
+    boxes = results[0].boxes
+
     if boxes is None or len(boxes) == 0:
         return frame_rgb
-    areas = [(b[2]-b[0])*(b[3]-b[1]) for b in boxes.xyxy.cpu().numpy()]
-    best      = int(np.argmax(areas))
-    x1,y1,x2,y2 = boxes.xyxy[best].cpu().numpy().astype(int)
-    h, w      = frame_rgb.shape[:2]
-    x1 = max(0, x1-pad); y1 = max(0, y1-pad)
-    x2 = min(w, x2+pad); y2 = min(h, y2+pad)
+
+    coordinates = boxes.xyxy.cpu().numpy()
+
+    areas = []
+
+    for box in coordinates:
+
+        x1, y1, x2, y2 = box
+
+        area = (x2 - x1) * (y2 - y1)
+
+        areas.append(area)
+
+    best = int(np.argmax(areas))
+
+    x1, y1, x2, y2 = (
+        coordinates[best].astype(int)
+    )
+
+    height, width = frame_rgb.shape[:2]
+
+    x1 = max(0, x1 - pad)
+    y1 = max(0, y1 - pad)
+
+    x2 = min(width, x2 + pad)
+    y2 = min(height, y2 + pad)
+
     crop = frame_rgb[y1:y2, x1:x2]
-    return crop if crop.size > 0 else frame_rgb
+
+    if crop.size == 0:
+        return frame_rgb
+
+    return crop
 
 
-# ─────────────────────────────────────────────
-# NUMERIC SORT  (_0, _10, _100 correct order)
-# ─────────────────────────────────────────────
-def numeric_sort_key(p):
-    stem  = Path(p).stem
-    parts = stem.rsplit("_", 1)
-    return int(parts[-1]) if len(parts) > 1 and parts[-1].isdigit() else 0
+# ==================================================
+# FRAME SORTING
+# ==================================================
+
+def numeric_sort_key(path):
+
+    return int(path.stem.split("_")[-1])
 
 
-# ─────────────────────────────────────────────
-# GROUP FRAMES INTO SEQUENCES
-# ─────────────────────────────────────────────
-def group_frames_into_sequences(frame_paths, seq_len, stride):
-    sampled   = frame_paths[::stride]
-    sequences = []
-    for i in range(0, len(sampled) - seq_len + 1, seq_len):
-        chunk = sampled[i: i + seq_len]
-        if len(chunk) == seq_len:
-            sequences.append(chunk)
-    return sequences
+# ==================================================
+# LOAD VIDEO CLIPS
+# ==================================================
+
+def get_clip_folders(split, class_name):
+
+    class_dir = DATA_ROOT / split / class_name
+
+    if not class_dir.exists():
+
+        print("[WARNING] Missing directory:", class_dir)
+
+        return []
+
+    clip_folders = sorted(
+        [
+            folder
+            for folder in class_dir.iterdir()
+            if folder.is_dir()
+        ]
+    )
+
+    return clip_folders
 
 
-# ─────────────────────────────────────────────
-# CACHE BUILDER
-# ─────────────────────────────────────────────
+# ==================================================
+# FEATURE CACHE BUILDER
+# ==================================================
+
 def extract_and_cache(split="train"):
-    os.makedirs(CACHE_DIR, exist_ok=True)
+
+    if split not in SPLITS:
+
+        raise ValueError(
+            f"Invalid split: {split}"
+        )
+
+    if not DATA_ROOT.exists():
+
+        raise FileNotFoundError(
+            f"Dataset not found: {DATA_ROOT}"
+        )
+
+    CACHE_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    print("\n===================================")
+    print(f"BUILDING {split.upper()} FEATURE CACHE")
+    print("===================================")
+
+    # Load models
+
     yolo = YOLO("yolov8n.pt")
-    cnn  = build_feature_extractor()
-    tfm  = train_transform if split == "train" else val_transform
+
+    cnn = build_feature_extractor()
+
     total = 0
+    skipped = 0
+    failed = 0
 
     for class_name, label in CLASSES.items():
-        class_dir = Path(DATA_ROOT) / split / class_name
-        if not class_dir.exists():
-            print(f"[WARN] {class_dir} not found — skipping.")
-            continue
 
-        all_frames = sorted(class_dir.glob("*.png"), key=numeric_sort_key)
-        if not all_frames:
-            print(f"[WARN] No PNGs in {class_dir}")
-            continue
+        clip_folders = get_clip_folders(
+            split,
+            class_name
+        )
 
-        print(f"\n[{split.upper()}] {class_name}: {len(all_frames)} frames")
-        sequences = group_frames_into_sequences(all_frames, SEQ_LEN, FRAME_STRIDE)
-        print(f"  -> {len(sequences)} sequences of {SEQ_LEN} frames each")
+        print(
+            f"\n[{split.upper()}] "
+            f"{class_name}: "
+            f"{len(clip_folders)} clips"
+        )
 
-        cache_class_dir = Path(CACHE_DIR) / split / class_name
-        cache_class_dir.mkdir(parents=True, exist_ok=True)
+        cache_class_dir = (
+            CACHE_DIR / split / class_name
+        )
 
-        for seq_idx, frame_paths in enumerate(
-                tqdm(sequences, desc=f"  Caching {class_name}")):
-            cache_path = cache_class_dir / f"seq_{seq_idx:05d}.npy"
+        cache_class_dir.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        for clip_folder in tqdm(
+            clip_folders,
+            desc=f"Processing {class_name}"
+        ):
+
+            clip_name = clip_folder.name
+
+            cache_path = (
+                cache_class_dir /
+                f"{clip_name}.npy"
+            )
+
+            # Check existing cache
+
             if cache_path.exists():
-                total += 1
+
+                try:
+
+                    cached = np.load(cache_path)
+
+                    if cached.shape == (SEQ_LEN, 1280):
+
+                        skipped += 1
+                        continue
+
+                except Exception:
+                    pass
+
+            # Get frames from this clip only
+
+            frame_paths = sorted(
+                clip_folder.glob("frame_*.jpg"),
+                key=numeric_sort_key
+            )
+
+            if len(frame_paths) != SEQ_LEN:
+
+                print(
+                    f"\n[WARNING] Invalid frame count: "
+                    f"{clip_name}"
+                )
+
+                failed += 1
                 continue
 
             tensors = []
-            for fp in frame_paths:
-                img = cv2.imread(str(fp))
+
+            # Process all 8 frames
+
+            for frame_path in frame_paths:
+
+                img = cv2.imread(str(frame_path))
+
                 if img is None:
-                    continue
-                img  = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                crop = get_person_crop(yolo, img)
-                tensors.append(tfm(crop))
+                    break
+
+                img = cv2.cvtColor(
+                    img,
+                    cv2.COLOR_BGR2RGB
+                )
+
+                crop = get_person_crop(
+                    yolo,
+                    img
+                )
+
+                tensor = image_transform(crop)
+
+                tensors.append(tensor)
 
             if len(tensors) != SEQ_LEN:
+
+                failed += 1
                 continue
 
-            batch = torch.stack(tensors).to(DEVICE)
-            with torch.no_grad():
-                feats = cnn(batch).cpu().numpy()
+            # MobileNetV2 feature extraction
 
-            np.save(str(cache_path), feats)
+            batch = torch.stack(tensors).to(DEVICE)
+
+            with torch.inference_mode():
+
+                features = cnn(batch)
+
+            features = features.cpu().numpy()
+
+            # Expected shape: (8, 1280)
+
+            if features.shape != (SEQ_LEN, 1280):
+
+                print(
+                    f"\n[ERROR] Unexpected feature shape: "
+                    f"{features.shape}"
+                )
+
+                failed += 1
+                continue
+
+            np.save(
+                cache_path,
+                features.astype(np.float32)
+            )
+
             total += 1
 
-    print(f"\n[{split}] Done — {total} sequences cached.")
+    print("\n========== CACHE SUMMARY ==========")
+
+    print("Split:", split)
+    print("Newly cached:", total)
+    print("Already cached:", skipped)
+    print("Failed:", failed)
+
+    print(
+        "Total available:",
+        total + skipped
+    )
 
 
-# ─────────────────────────────────────────────
-# PYTORCH DATASET
-# ─────────────────────────────────────────────
+# ==================================================
+# PYTORCH CACHED FEATURE DATASET
+# ==================================================
+
 class CachedFeatureDataset(Dataset):
-    def __init__(self, split="train", augment=False):
+
+    def __init__(
+        self,
+        split="train",
+        augment=False
+    ):
+
+        if split not in SPLITS:
+
+            raise ValueError(
+                f"Invalid split: {split}"
+            )
+
         self.augment = augment
+
         self.samples = []
 
         for class_name, label in CLASSES.items():
-            cache_dir = Path(CACHE_DIR) / split / class_name
+
+            cache_dir = (
+                CACHE_DIR / split / class_name
+            )
+
             if not cache_dir.exists():
                 continue
-            for npy in sorted(cache_dir.glob("*.npy")):
-                self.samples.append((str(npy), label))
+
+            for npy in sorted(
+                cache_dir.glob("*.npy")
+            ):
+
+                self.samples.append(
+                    (str(npy), label)
+                )
 
         random.shuffle(self.samples)
-        n_susp   = sum(1 for _, l in self.samples if l == 1)
-        n_normal = sum(1 for _, l in self.samples if l == 0)
-        print(f"[Dataset:{split}] {len(self.samples)} sequences  "
-              f"| suspicious={n_susp}  normal={n_normal}")
+
+        normal_count = sum(
+            1 for _, label in self.samples
+            if label == 0
+        )
+
+        abnormal_count = sum(
+            1 for _, label in self.samples
+            if label == 1
+        )
+
+        print(
+            f"\n[Dataset: {split}] "
+            f"Total: {len(self.samples)} "
+            f"| Normal: {normal_count} "
+            f"| Abnormal: {abnormal_count}"
+        )
 
     def __len__(self):
+
         return len(self.samples)
 
     def __getitem__(self, idx):
+
         npy_path, label = self.samples[idx]
-        feats = np.load(npy_path).astype(np.float32)
 
-        # Stronger augmentation to fight overfitting
-        if self.augment and random.random() < 0.6:      # increased from 0.4
-            feats = np.roll(feats, random.randint(1, 4), axis=0)  # increased range
-        if self.augment and random.random() < 0.5:      # increased from 0.3
-            feats += np.random.normal(0, 0.05, feats.shape).astype(np.float32)  # more noise
-        if self.augment and random.random() < 0.3:      # NEW: random feature dropout
-            mask  = np.random.binomial(1, 0.9, feats.shape).astype(np.float32)
-            feats = feats * mask
+        features = np.load(
+            npy_path
+        ).astype(np.float32)
 
-        return (torch.tensor(feats),
-                torch.tensor(label, dtype=torch.float32))
+        # Gaussian noise augmentation
 
+        if self.augment and random.random() < 0.5:
+
+            noise = np.random.normal(
+                0,
+                0.05,
+                features.shape
+            ).astype(np.float32)
+
+            features += noise
+
+        # Feature dropout
+
+        if self.augment and random.random() < 0.3:
+
+            mask = np.random.binomial(
+                1,
+                0.9,
+                features.shape
+            ).astype(np.float32)
+
+            features *= mask
+
+        return (
+
+            torch.tensor(features),
+
+            torch.tensor(
+                label,
+                dtype=torch.float32
+            )
+
+        )
+
+
+# ==================================================
+# CLASS WEIGHTS
+# ==================================================
 
 def get_class_weights(dataset):
-    labels       = [l for _, l in dataset.samples]
-    n_normal     = labels.count(0)
-    n_suspicious = labels.count(1)
-    pos_weight   = n_normal / max(n_suspicious, 1)
-    print(f"[Weights] pos_weight={pos_weight:.2f}  "
-          f"(normal={n_normal}, suspicious={n_suspicious})")
-    return torch.tensor([pos_weight])
+
+    labels = [
+        label
+        for _, label in dataset.samples
+    ]
+
+    normal_count = labels.count(0)
+
+    abnormal_count = labels.count(1)
+
+    pos_weight = (
+        normal_count /
+        max(abnormal_count, 1)
+    )
+
+    print(
+        f"\n[CLASS WEIGHTS] "
+        f"pos_weight={pos_weight:.3f}"
+    )
+
+    return torch.tensor(
+        [pos_weight],
+        dtype=torch.float32
+    )
 
 
-# ─────────────────────────────────────────────
+# ==================================================
 # MAIN
-# ─────────────────────────────────────────────
+# ==================================================
+
 if __name__ == "__main__":
-    print("=== Building TRAIN cache ===")
+
+    print("\nDCSASS DATASET FEATURE EXTRACTION")
+
+    print("\n1. Training cache")
+
     extract_and_cache("train")
-    print("\n=== Building VAL cache ===")
+
+    print("\n2. Validation cache")
+
     extract_and_cache("val")
-    print("\nDone — run train.py next.")
+
+    print("\nFeature extraction preparation completed.")

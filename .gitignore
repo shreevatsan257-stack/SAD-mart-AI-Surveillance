@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Dataset and extracted frames
+dcsass_frames/
+cache/
+
+# Large model weights
+models/
+*.pt
+*.pth
+
+# Test videos
+test videos/
+
+# Backups
+*.backup
+gui_backup.txt
+gui_final3_backup.py
